@@ -1,8 +1,8 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 
-// 公開先: https://kanora-hp.pages.dev/games/cyber-factory/
+// Cloudflare Workers custom domain: deploy at the domain root.
 export default defineConfig({
   plugins: [react()],
-  base: '/games/cyber-factory/'
+  base: '/'
 })
