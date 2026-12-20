@@ -1,0 +1,20 @@
+{
+  "appId": "io.github.kanorastudio.cyberfactory",
+  "appName": "Cyber Factory",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  },
+  "backgroundColor": "#0d0d1f",
+  "plugins": {
+    "SplashScreen": {
+      "launchShowDuration": 1500,
+      "backgroundColor": "#0d0d1f",
+      "showSpinner": false
+    },
+    "StatusBar": {
+      "style": "DARK",
+      "backgroundColor": "#0d0d1f"
+    }
+  }
+}

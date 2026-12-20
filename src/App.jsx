@@ -1,12 +1,10 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Zap, Cpu, Battery, Wifi, Radio, Trophy, Users, Save, Crown, LogOut, Star, ShoppingCart, TrendingUp, Settings, Award, Gift, Volume2, VolumeX } from 'lucide-react';
-import { auth, db } from './firebase';
-import {
-  signInAnonymously, signInWithPopup, GoogleAuthProvider,
-  createUserWithEmailAndPassword, signInWithEmailAndPassword,
-  signOut, onAuthStateChanged
-} from 'firebase/auth';
-import { doc, setDoc, getDoc, collection, query, orderBy, limit, onSnapshot } from 'firebase/firestore';
+import { supabase, toUser, isConfigured, turnstileSiteKey } from './supabase';
+
+// Analyticsは環境によってはundefinedなので安全に呼ぶためのヘルパー
+const track = () => {}; // Supabaseには標準のアナリティクスがないため何もしない
+
 
 // ============================================================
 // 定数
@@ -118,6 +116,61 @@ function useSoundEngine(enabled) {
   };
 }
 
+// Cloudflare Turnstile（CAPTCHA）。siteKey が空なら何も表示しない
+function TurnstileWidget({ siteKey, onToken, resetKey }) {
+  const boxRef = useRef(null);
+  const widgetId = useRef(null);
+  const onTokenRef = useRef(onToken);
+  onTokenRef.current = onToken;
+
+  useEffect(() => {
+    if (!siteKey) return;
+    let cancelled = false;
+    const render = () => {
+      if (cancelled || !window.turnstile || !boxRef.current || widgetId.current !== null) return;
+      widgetId.current = window.turnstile.render(boxRef.current, {
+        sitekey: siteKey,
+        theme: 'dark',
+        callback: (t) => onTokenRef.current(t),
+        'expired-callback': () => onTokenRef.current(''),
+        'error-callback': () => onTokenRef.current(''),
+      });
+    };
+    if (window.turnstile) {
+      render();
+    } else {
+      let sc = document.getElementById('cf-turnstile-script');
+      if (!sc) {
+        sc = document.createElement('script');
+        sc.id = 'cf-turnstile-script';
+        sc.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+        sc.async = true;
+        sc.defer = true;
+        document.head.appendChild(sc);
+      }
+      sc.addEventListener('load', render);
+    }
+    return () => {
+      cancelled = true;
+      if (widgetId.current !== null && window.turnstile) {
+        try { window.turnstile.remove(widgetId.current); } catch (e) {}
+      }
+      widgetId.current = null;
+    };
+  }, [siteKey]);
+
+  // トークンは1回使い切りなので、認証を試すたびに作り直す
+  useEffect(() => {
+    if (resetKey && widgetId.current !== null && window.turnstile) {
+      try { window.turnstile.reset(widgetId.current); } catch (e) {}
+      onTokenRef.current('');
+    }
+  }, [resetKey]);
+
+  if (!siteKey) return null;
+  return <div ref={boxRef} className="flex justify-center mt-4" />;
+}
+
 export default function App() {
   const isMobile = useIsMobile();
 
@@ -127,6 +180,10 @@ export default function App() {
   const [email, setEmail]           = useState('');
   const [password, setPassword]     = useState('');
   const [loginErr, setLoginErr]     = useState('');
+  const [captchaToken, setCaptchaToken] = useState('');
+  const [captchaReset, setCaptchaReset]   = useState(0);
+  const loadedRef = useRef(false); // セーブの読み込みが成功するまで保存しない（0で上書きしない）
+  const saveRef = useRef(null);    // 最新の save を保持（自動保存用）
 
   const [energy, setEnergy]         = useState(0);
   const [clickPow, setClickPow]     = useState(1);
@@ -140,6 +197,8 @@ export default function App() {
   const [uname, setUname]           = useState('');
   const [unameIn, setUnameIn]       = useState('');
   const [showUname, setShowUname]   = useState(false);
+  const [rankAsk, setRankAsk]       = useState(null);   // ランキング登録の確認ダイアログ（{ hi }）
+  const [rankBusy, setRankBusy]       = useState(false);
   const [lb, setLb]                 = useState([]);
   const [showLb, setShowLb]         = useState(false);
   const [showAcc, setShowAcc]       = useState(false);
@@ -163,16 +222,40 @@ export default function App() {
   const sfx = useSoundEngine(soundOn);
   const particleId = useRef(0);
 
+  const userIdRef = useRef(null);
   useEffect(() => {
-    return onAuthStateChanged(auth, async u => {
-      if (u) { setUser(u); setShowLogin(false); await load(u); }
-      else   { setUser(null); setShowLogin(true); }
+    const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
+      // コールバック内でSupabaseを直接awaitするとデッドロックするため次のtickで処理
+      setTimeout(async () => {
+        const u = toUser(session?.user);
+        if (u) {
+          // トークン更新・タブ復帰で再ロードして進行状況を上書きしないよう、ユーザー切替時のみ読み込む
+          if (userIdRef.current !== u.uid) {
+            userIdRef.current = u.uid;
+            loadedRef.current = false;
+            setUser(u); setShowLogin(false); await load(u);
+          }
+        } else {
+          userIdRef.current = null;
+          loadedRef.current = false;
+          setUser(null); setShowLogin(true);
+        }
+      }, 0);
     });
+    return () => sub.subscription.unsubscribe();
   }, []);
 
+  const fetchLb = async () => {
+    const { data, error } = await supabase
+      .from('leaderboard').select('uid,username,high_score')
+      .order('high_score', { ascending: false }).limit(10);
+    if (!error && data) setLb(data.map(d => ({ id: d.uid, username: d.username, highScore: d.high_score })));
+  };
   useEffect(() => {
-    const q = query(collection(db,'leaderboard'), orderBy('highScore','desc'), limit(10));
-    return onSnapshot(q, s => setLb(s.docs.map(d=>({id:d.id,...d.data()}))), ()=>{});
+    if (!isConfigured) setLoginErr('config.js に Supabase の URL と Anon Key を設定してください');
+    fetchLb();
+    const iv = setInterval(fetchLb, 30000);
+    return () => clearInterval(iv);
   }, []);
 
   useEffect(() => {
@@ -195,9 +278,20 @@ export default function App() {
 
   useEffect(() => {
     if (!user) return;
-    const iv = setInterval(()=>save(false), 30000);
-    return ()=>clearInterval(iv);
-  }, [user, energy, clickPow, clicks, gens, bought, hi, presN, presB, uname, achieved]);
+    // 依存配列は user のみ（energy 等を入れると毎秒タイマーが作り直されて一度も発火しない）
+    const iv = setInterval(() => { if (saveRef.current) saveRef.current(false, true); }, 15000);
+    const onHide = () => {
+      if (document.visibilityState === 'hidden' && saveRef.current) saveRef.current(false, true);
+    };
+    const onLeave = () => { if (saveRef.current) saveRef.current(false, true); };
+    document.addEventListener('visibilitychange', onHide);
+    window.addEventListener('pagehide', onLeave);
+    return () => {
+      clearInterval(iv);
+      document.removeEventListener('visibilitychange', onHide);
+      window.removeEventListener('pagehide', onLeave);
+    };
+  }, [user]);
 
   useEffect(() => {
     if (!showAd || adN<=0) return;
@@ -220,13 +314,17 @@ export default function App() {
 
   const load = async u => {
     try {
-      const ud = await getDoc(doc(db,'users',u.uid));
-      if (ud.exists()) setUname(ud.data().username||'');
-      else if (u.displayName) setUname(u.displayName);
+      const ud = await supabase.from('users').select('username').eq('uid', u.uid).maybeSingle();
+      if (ud.data) setUname(ud.data.username||'');
+      else if (u.displayName) {
+        setUname(u.displayName);
+        await supabase.from('users').upsert({ uid:u.uid, username:u.displayName, email:u.email||'', updated_at:new Date().toISOString() });
+      }
 
-      const sd = await getDoc(doc(db,'saves',u.uid));
-      if (sd.exists()) {
-        const d = sd.data();
+      const sd = await supabase.from('saves').select('save_data').eq('uid', u.uid).maybeSingle();
+      if (sd.error) throw sd.error;
+      if (sd.data && sd.data.save_data) {
+        const d = JSON.parse(sd.data.save_data);
         setEnergy(d.energy||0);
         setClickPow(d.clickPow||1);
         setClicks(d.clicks||0);
@@ -247,65 +345,131 @@ export default function App() {
           }
         }
       }
-    } catch(e){ console.error(e); }
+      loadedRef.current = true; // 読み込み成功（セーブ未作成の新規ユーザーも含む）
+    } catch(e){
+      console.error(e);
+      setSaveMsg('❌ セーブの読み込みに失敗しました: ' + e.message + '（再読み込みしてください）');
+    }
   };
 
-  const save = async (showAdAfter=true) => {
-    if (!user) return;
+  const save = async (showAdAfter=true, silent=false) => {
+    if (!user || !loadedRef.current) return;
     try {
       const newHi = Math.max(hi, Math.floor(energy));
-      await setDoc(doc(db,'saves',user.uid), {
-        energy,clickPow,clicks,gens,bought,hi:newHi,presN,presB,achieved,
-        lastSaved:new Date().toISOString()
-      },{merge:true});
-      if (uname && !user.isAnonymous && Math.floor(energy)>hi) {
-        try {
-          await setDoc(doc(db,'leaderboard',user.uid),{username:uname,highScore:Math.floor(energy),updatedAt:new Date().toISOString()},{merge:true});
-        } catch(e){}
-      }
+      const now = new Date().toISOString();
+      const payload = { energy,clickPow,clicks,gens,bought,hi:newHi,presN,presB,achieved,lastSaved:now.replace(/\.\d{3}Z$/,'Z') };
+      const { error: saveErr } = await supabase.from('saves').upsert({ uid:user.uid, save_data:JSON.stringify(payload), updated_at:now });
+      if (saveErr) throw saveErr;
+      // ランキングへの登録は自動では行わない（手動保存のあと、確認ダイアログで本人が選ぶ）
       if (newHi>hi) setHi(newHi);
-      sfx.save();
-      setSaveMsg('✅ 保存完了');
-      setTimeout(()=>setSaveMsg(''),2000);
-      if (showAdAfter) { setAdN(5); setShowAd(true); }
+      if (!silent) {
+        sfx.save();
+        setSaveMsg('✅ 保存完了');
+        setTimeout(()=>setSaveMsg(''),2000);
+      }
+      if (showAdAfter) {
+        if (!user.isAnonymous) setRankAsk({ hi: newHi }); // 回答後に広告を表示
+        else { setAdN(5); setShowAd(true); }              // ゲストはランキング対象外
+      }
     } catch(e){
-      sfx.error();
+      if (!silent) sfx.error();
       setSaveMsg('❌ '+e.message);
       setTimeout(()=>setSaveMsg(''),5000);
     }
+  };
+  saveRef.current = save; // 毎レンダーで最新の save を保持
+
+  // ランキング確認ダイアログを閉じて、広告を表示
+  const closeRankAsk = () => { setRankAsk(null); setAdN(5); setShowAd(true); };
+  // 「登録する」: 現在の最高記録をランキングに登録
+  const registerRank = async () => {
+    if (!user || !rankAsk || rankBusy) return;
+    setRankBusy(true);
+    try {
+      const { error } = await supabase.from('leaderboard').upsert({
+        uid: user.uid, username: uname, high_score: rankAsk.hi, updated_at: new Date().toISOString()
+      });
+      if (error) throw error;
+      fetchLb();
+      setSaveMsg('🏆 ランキングに登録しました');
+      setTimeout(()=>setSaveMsg(''),3000);
+    } catch(e){
+      setSaveMsg('❌ ランキング登録に失敗: '+e.message);
+      setTimeout(()=>setSaveMsg(''),5000);
+    }
+    setRankBusy(false);
+    closeRankAsk();
   };
 
   const saveUname = async () => {
     if (!user||!unameIn.trim()) return;
     const n=unameIn.trim();
     try {
-      await setDoc(doc(db,'users',user.uid),{username:n,email:user.email||'',updatedAt:new Date().toISOString()},{merge:true});
+      const { error: unErr } = await supabase.from('users').upsert({ uid:user.uid, username:n, email:user.email||'', updated_at:new Date().toISOString() });
+      if (unErr) throw unErr;
       setUname(n); setUnameIn(''); setShowUname(false);
       setSaveMsg('✅ ユーザー名設定完了');
       setTimeout(()=>setSaveMsg(''),2000);
     } catch(e){ setSaveMsg('❌ '+e.message); setTimeout(()=>setSaveMsg(''),4000); }
   };
 
-  const loginGoogle = async()=>{
+  // CAPTCHA: siteKey が設定されているときだけトークンを必須にする
+  const needCaptcha = () => {
+    if (turnstileSiteKey && !captchaToken) {
+      setLoginErr('「私はロボットではありません」の確認が終わるまで少し待ってください');
+      return true;
+    }
+    return false;
+  };
+  const captchaOpts = () => (turnstileSiteKey ? { captchaToken } : {});
+  const isCaptchaErr = (e) => /captcha/i.test(e?.message || '');
+  const afterAttempt = () => { if (turnstileSiteKey) setCaptchaReset(n => n + 1); };
+
+  const loginEmail=async()=>{
+    let sent = false;
     try {
       setLoginErr('');
-      const r=await signInWithPopup(auth,new GoogleAuthProvider());
-      if (r.user.displayName) {
-        await setDoc(doc(db,'users',r.user.uid),{username:r.user.displayName,email:r.user.email||'',updatedAt:new Date().toISOString()},{merge:true});
-      }
-    } catch(e){ setLoginErr('Googleログイン失敗: '+e.code); }
-  };
-  const loginEmail=async()=>{
-    try { setLoginErr(''); if (!email||!password){setLoginErr('入力してください');return;} await signInWithEmailAndPassword(auth,email,password); }
-    catch(e){ setLoginErr('メール/パスワードが違います'); }
+      if (!email||!password){setLoginErr('入力してください');return;}
+      if (needCaptcha()) return;
+      sent = true;
+      const { error } = await supabase.auth.signInWithPassword({ email, password, options: captchaOpts() });
+      if (error) throw error;
+      track('login', { method: 'email' });
+    } catch(e){
+      setLoginErr(isCaptchaErr(e) ? 'CAPTCHA認証に失敗しました。もう一度お試しください' : 'メール/パスワードが違います');
+    } finally { if (sent) afterAttempt(); }
   };
   const signupEmail=async()=>{
-    try { setLoginErr(''); if (!email||!password){setLoginErr('入力してください');return;} if (password.length<6){setLoginErr('パスワードは6文字以上');return;} await createUserWithEmailAndPassword(auth,email,password); }
-    catch(e){ setLoginErr(e.code==='auth/email-already-in-use'?'このメールは使用中':'作成失敗: '+e.code); }
+    let sent = false;
+    try {
+      setLoginErr('');
+      if (!email||!password){setLoginErr('入力してください');return;}
+      if (password.length<6){setLoginErr('パスワードは6文字以上');return;}
+      if (needCaptcha()) return;
+      sent = true;
+      const { data, error } = await supabase.auth.signUp({ email, password, options: captchaOpts() });
+      if (error) throw error;
+      if (!data.session) { setLoginErr('確認メールを送信しました。メール内のリンクを開いてからログインしてください'); return; }
+      track('sign_up', { method: 'email' });
+    } catch(e){
+      setLoginErr(isCaptchaErr(e) ? 'CAPTCHA認証に失敗しました。もう一度お試しください' : /already registered/i.test(e.message)?'このメールは使用中':'作成失敗: '+e.message);
+    } finally { if (sent) afterAttempt(); }
   };
-  const loginAnon=async()=>{ try { setLoginErr(''); await signInAnonymously(auth); } catch(e){ setLoginErr('失敗: '+e.code); } };
+  const loginAnon=async()=>{
+    let sent = false;
+    try {
+      setLoginErr('');
+      if (needCaptcha()) return;
+      sent = true;
+      const { error } = await supabase.auth.signInAnonymously({ options: captchaOpts() });
+      if (error) throw error;
+      track('login', { method: 'anonymous' });
+    } catch(e){
+      setLoginErr(isCaptchaErr(e) ? 'CAPTCHA認証に失敗しました。もう一度お試しください' : '失敗: '+e.message);
+    } finally { if (sent) afterAttempt(); }
+  };
   const logout=async()=>{
-    await save(false); await signOut(auth);
+    await save(false); await supabase.auth.signOut();
     setEnergy(0);setClickPow(1);setClicks(0);setGens(INIT_GENS);setBought([]);
     setUname('');setHi(0);setPresN(0);setPresB(1);setAchieved([]);setShowAcc(false);
   };
@@ -386,6 +550,7 @@ export default function App() {
   const prestige=()=>{
     const nc=presN+1;
     const newBonus = 1+nc*0.5;
+    track('prestige', { prestige_count: nc, bonus: newBonus });
     setPresN(nc);setPresB(newBonus);
     setEnergy(0);setClickPow(1);setClicks(0);setGens(INIT_GENS);setBought([]);
     setShowPres(false);
@@ -509,15 +674,6 @@ export default function App() {
             <p className="text-center text-cyan-400 mb-5 text-xs">// ログインして開始 //</p>
             {loginMode==='select' && (
               <div className="space-y-3">
-                <button onClick={loginGoogle} className="w-full px-6 py-3 bg-white text-gray-800 rounded-lg font-bold hover:bg-gray-100 transition-all flex items-center justify-center gap-2">
-                  <svg className="w-5 h-5" viewBox="0 0 24 24">
-                    <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
-                    <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
-                    <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"/>
-                    <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/>
-                  </svg>
-                  Googleでログイン
-                </button>
                 <button onClick={()=>setLoginMode('login')} className="w-full px-6 py-3 bg-gradient-to-r from-purple-600 to-fuchsia-600 rounded-lg font-bold hover:opacity-90">メールでログイン</button>
                 <button onClick={()=>setLoginMode('signup')} className="w-full px-6 py-3 bg-gradient-to-r from-cyan-600 to-blue-600 rounded-lg font-bold hover:opacity-90">新規アカウント作成</button>
                 <div className="relative my-2"><div className="absolute inset-0 flex items-center"><div className="w-full border-t border-gray-600"/></div><div className="relative flex justify-center text-xs"><span className="px-2 bg-slate-900 text-gray-400">または</span></div></div>
@@ -534,6 +690,30 @@ export default function App() {
                 <button onClick={()=>{setLoginMode('select');setLoginErr('');}} className="w-full px-6 py-3 bg-gray-700 rounded-lg font-bold hover:bg-gray-600">戻る</button>
               </div>
             )}
+            <TurnstileWidget siteKey={turnstileSiteKey} onToken={setCaptchaToken} resetKey={captchaReset} />
+          </div>
+        </div>
+      )}
+
+      {rankAsk && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
+          <div className="bg-gradient-to-br from-slate-900 to-purple-900 border-4 border-yellow-500 rounded-2xl p-6 max-w-sm w-full">
+            <h2 className="text-xl font-black mb-1 text-center" style={{fontFamily:'"Orbitron",monospace'}}>🏆 ランキングに登録しますか？</h2>
+            <div className="text-xs text-gray-400 text-center mb-4">保存しました</div>
+            <div className="bg-black/40 border border-yellow-500/40 rounded-xl p-4 mb-4 text-center">
+              <div className="text-xs text-gray-400 mb-1">登録される記録（現在の最高）</div>
+              <div className="text-3xl font-black text-yellow-400" style={{fontFamily:'"Orbitron",monospace'}}>{fmt(rankAsk.hi)}</div>
+              {uname
+                ? <div className="text-xs text-gray-400 mt-2">ユーザー名: <span className="text-fuchsia-300 font-bold">{uname}</span></div>
+                : <div className="text-xs text-red-400 mt-2">ユーザー名が未設定です。登録するには先に設定してください</div>}
+            </div>
+            <div className="text-xs text-gray-500 text-center mb-4">「登録しない」を選ぶと、ランキングには反映されません</div>
+            <div className="flex gap-3">
+              {uname
+                ? <button onClick={registerRank} disabled={rankBusy} className="flex-1 py-3 bg-gradient-to-r from-yellow-600 to-orange-600 rounded-lg font-bold hover:opacity-90 disabled:opacity-50">{rankBusy?'登録中...':'登録する'}</button>
+                : <button onClick={()=>{setRankAsk(null);setShowUname(true);}} className="flex-1 py-3 bg-gradient-to-r from-cyan-600 to-purple-600 rounded-lg font-bold hover:opacity-90">ユーザー名を設定</button>}
+              <button onClick={closeRankAsk} disabled={rankBusy} className="flex-1 py-3 bg-gray-700 rounded-lg font-bold hover:bg-gray-600 disabled:opacity-50">登録しない</button>
+            </div>
           </div>
         </div>
       )}
@@ -558,7 +738,9 @@ export default function App() {
               <h2 className="text-2xl font-black" style={{fontFamily:'"Orbitron",monospace',textShadow:'0 0 20px #ffff00'}}><Trophy className="inline mr-2 w-7 h-7"/>RANKING</h2>
               <button onClick={()=>setShowLb(false)} className="text-2xl hover:text-red-400">✕</button>
             </div>
-            {user?.isAnonymous && <div className="mb-3 px-4 py-2 bg-yellow-900/50 border border-yellow-500 rounded text-yellow-300 text-sm">⚠️ ランキング参加はGoogle/メールログイン必須</div>}
+            {user?.isAnonymous
+              ? <div className="mb-3 px-4 py-2 bg-yellow-900/50 border border-yellow-500 rounded text-yellow-300 text-sm">⚠️ ランキング参加はメールログイン必須</div>
+              : <div className="mb-3 px-4 py-2 bg-black/40 border border-yellow-500/30 rounded text-gray-400 text-xs">💾 保存ボタンを押すと、現在の最高記録をランキングに登録するか選べます</div>}
             <div className="space-y-2">
               {lb.length===0?<p className="text-center text-gray-400 py-8">まだランキングがありません</p>
               :lb.map((l,i)=>(
